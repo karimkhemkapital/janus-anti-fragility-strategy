@@ -41,7 +41,8 @@ RF       = 0.02   # risk-free rate used in excess-return and Black-Scholes prici
 SMOOTH_W = 21     # Savitzky-Golay window for smoothing scale-factor derivatives
 SMOOTH_P = 3      # polynomial order of the SG filter
 NORM_W   = 252    # rolling annualisation window (252 trading days)
-PRICE_HISTORY_START = "2000-01-01"
+PRICE_HISTORY_START = "2015-01-02"
+PRICE_HISTORY_END   = "2026-04-18"  # yfinance end is exclusive; archive ends 2026-04-17
 
 BASE_DIR     = Path(__file__).resolve().parent
 CACHE        = BASE_DIR / "_yf_cache"
@@ -58,6 +59,8 @@ class RunConfig:
     smooth_window: int = SMOOTH_W
     smooth_polyorder: int = SMOOTH_P
     norm_window: int = NORM_W
+    stress_window: int = 63
+    stress_baseline_window: int = 252
     min_confirm_window: int = 3
     max_confirm_window: int = 30
     rolling_fragility_window: int = 252
@@ -411,13 +414,110 @@ def scale_factor(price: pd.Series, config: Optional[RunConfig] = None) -> Tuple[
 
 def density(R: pd.Series) -> pd.Series:
     """
-    rho(t) = 1 / R(t)^3
-    From the Friedmann continuity equation for pressureless dust (w=0):
-    matter density scales as a^{-3} as the universe expands.
-    rho_plus  = density of the positive-mass universe (risky asset)
-    rho_minus = density of the negative-mass universe (safe-haven asset)
+    Cosmological dust reference: rho(t) = 1 / R(t)^3.
+
+    In the financial Janus switch this raw scale-factor density is not used
+    directly, because a rising risky price would mechanically become low
+    density and force H2 negative for the wrong reason. The trading density
+    is built below from MASS doctrine: dynamic beta and backward-looking
+    excess variance.
     """
     return 1.0 / R.clip(lower=1e-6) ** 3
+
+
+def rolling_mass_beta(price: pd.Series, config: Optional[RunConfig] = None) -> pd.Series:
+    """Causal rolling beta in R_excess = alpha - beta * sigma^2."""
+    config = ensure_config(config)
+    price = price.dropna().astype(float)
+    if len(price) == 0:
+        return pd.Series(dtype=float)
+
+    log_ret = np.log(price).diff()
+    excess = compute_excess_return(price, config=config)
+    variance = log_ret.rolling(config.norm_window).var() * config.norm_window
+    frame = pd.DataFrame({"excess": excess, "variance": variance}, index=price.index)
+
+    cov = frame["variance"].rolling(
+        config.rolling_fragility_window,
+        min_periods=config.rolling_fragility_window,
+    ).cov(frame["excess"])
+    var = frame["variance"].rolling(
+        config.rolling_fragility_window,
+        min_periods=config.rolling_fragility_window,
+    ).var()
+    beta = -(cov / var.replace(0.0, np.nan))
+    return beta.replace([np.inf, -np.inf], np.nan).reindex(price.index).ffill()
+
+
+def variance_excess_stress(price: pd.Series, config: Optional[RunConfig] = None) -> Tuple[pd.Series, pd.Series, pd.Series]:
+    """Backward-looking excess variance above its prior baseline."""
+    config = ensure_config(config)
+    price = price.dropna().astype(float)
+    if len(price) == 0:
+        empty = pd.Series(dtype=float)
+        return empty, empty, empty
+
+    log_ret = np.log(price).diff()
+    variance = log_ret.rolling(
+        config.stress_window,
+        min_periods=config.stress_window,
+    ).var() * config.norm_window
+    baseline = variance.rolling(
+        config.stress_baseline_window,
+        min_periods=config.stress_baseline_window,
+    ).median().shift(1)
+    stress = (variance / baseline.replace(0.0, np.nan) - 1.0)
+    stress = stress.replace([np.inf, -np.inf], np.nan).clip(lower=0.0).fillna(0.0)
+    return stress, variance, baseline
+
+
+def financial_mass_densities(price_plus: pd.Series, price_minus: pd.Series,
+                             config: Optional[RunConfig] = None) -> pd.DataFrame:
+    """
+    Financial Janus densities from the MASS doctrine.
+
+    R+ density is fragile-mass stability. It decreases when R+ variance is
+    excessive. R- density is negative-mass pressure. It appears only when
+    the risky leg is stressed and the refuge has negative dynamic beta.
+    Every input is rolling/backward-looking; early missing beta means no
+    crash signal is manufactured from future data.
+    """
+    config = ensure_config(config)
+    idx = price_plus.index.intersection(price_minus.index)
+    pp = price_plus.loc[idx].astype(float)
+    pn = price_minus.loc[idx].astype(float)
+
+    beta_plus = rolling_mass_beta(pp, config=config).reindex(idx).ffill()
+    beta_minus = rolling_mass_beta(pn, config=config).reindex(idx).ffill()
+    stress_plus, variance_plus, baseline_plus = variance_excess_stress(pp, config=config)
+    stress_minus, variance_minus, baseline_minus = variance_excess_stress(pn, config=config)
+    stress_plus = stress_plus.reindex(idx).fillna(0.0)
+    stress_minus = stress_minus.reindex(idx).fillna(0.0)
+
+    fragile_mass_plus = beta_plus.clip(lower=0.0).fillna(0.0)
+    negative_mass_minus = (-beta_minus).clip(lower=0.0).fillna(0.0)
+
+    rho_plus = fragile_mass_plus / (1.0 + stress_plus)
+    rho_minus = negative_mass_minus * stress_plus / (1.0 + stress_minus)
+    rho_plus = rho_plus.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    rho_minus = rho_minus.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+
+    return pd.DataFrame({
+        "density_model": "mass_variance_pressure",
+        "beta_plus_dynamic": beta_plus,
+        "beta_minus_dynamic": beta_minus,
+        "fragile_mass_plus": fragile_mass_plus,
+        "negative_mass_minus": negative_mass_minus,
+        "variance_plus": variance_plus.reindex(idx),
+        "variance_minus": variance_minus.reindex(idx),
+        "variance_baseline_plus": baseline_plus.reindex(idx),
+        "variance_baseline_minus": baseline_minus.reindex(idx),
+        "variance_stress_plus": stress_plus,
+        "variance_stress_minus": stress_minus,
+        "rho_plus": rho_plus,
+        "rho_minus": rho_minus,
+    }, index=idx)
+
 
 def pressure(rho: pd.Series, w: float = 0.0) -> pd.Series:
     """p = w·rho — equation of state. w=0 for dust (cold matter), w=1/3 for radiation."""
@@ -466,8 +566,9 @@ def solve_janus_coupled(price_plus: pd.Series, price_minus: pd.Series,
     R_plus, R1_plus, R2_plus = scale_factor(price_plus.loc[idx], config=config)
     R_minus, R1_minus, R2_minus = scale_factor(price_minus.loc[idx], config=config)
 
-    rho_plus = density(R_plus)
-    rho_minus = density(R_minus)
+    mass_density = financial_mass_densities(price_plus.loc[idx], price_minus.loc[idx], config=config)
+    rho_plus = mass_density["rho_plus"]
+    rho_minus = mass_density["rho_minus"]
     p_plus = pressure(rho_plus, w_plus)
     p_minus = pressure(rho_minus, w_minus)
 
@@ -478,7 +579,7 @@ def solve_janus_coupled(price_plus: pd.Series, price_minus: pd.Series,
     psi_plus = poisson_potential(rho_plus, rho_minus, G)
     psi_minus = -psi_plus
 
-    return pd.DataFrame({
+    result = pd.DataFrame({
         "R_plus": R_plus, "R_minus": R_minus,
         "R1_plus": R1_plus, "R1_minus": R1_minus,
         "R2_plus": R2_plus, "R2_minus": R2_minus,
@@ -488,6 +589,9 @@ def solve_janus_coupled(price_plus: pd.Series, price_minus: pd.Series,
         "acc_plus": acc_plus, "acc_minus": acc_minus,
         "psi_plus": psi_plus, "psi_minus": psi_minus
     }, index=idx)
+    for col in mass_density.columns:
+        result[col] = mass_density[col]
+    return result
 
 def calibration_window(delta_rho: pd.Series, min_win: Optional[int] = None,
                        max_win: Optional[int] = None,
@@ -553,135 +657,229 @@ def crash_regime_jpp_accel(price_plus: pd.Series, price_minus: pd.Series,
     return regime, diag
 
 def fetch_price(sym: str) -> pd.Series:
+    start_ts = pd.Timestamp(PRICE_HISTORY_START)
+    end_ts = pd.Timestamp(PRICE_HISTORY_END)
     candidates = [CACHE / f"{sym}_price.parquet", LEGACY_CACHE / f"{sym}_price.parquet"]
     for f in candidates:
         if f.exists():
             s = pd.read_parquet(f)["close"]
             if s.index.tz is not None:
                 s.index = s.index.tz_localize(None)
-            if len(s) and s.index.min() <= pd.Timestamp(PRICE_HISTORY_START):
+            s = s.loc[(s.index >= start_ts) & (s.index < end_ts)]
+            if len(s) and s.index.min() <= start_ts:
                 return s
 
     f = CACHE / f"{sym}_price.parquet"
-    end_date = (pd.Timestamp.today().normalize() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    s = yf.Ticker(sym).history(start=PRICE_HISTORY_START, end=end_date,
+    s = yf.Ticker(sym).history(start=PRICE_HISTORY_START, end=PRICE_HISTORY_END,
                                auto_adjust=True)["Close"].rename("close")
     s.index = s.index.tz_localize(None)
+    s = s.loc[(s.index >= start_ts) & (s.index < end_ts)]
     s.to_frame().to_parquet(f)
     return s
 
 def fetch_options(sym: str) -> Dict:
     tk  = yf.Ticker(sym)
     out = {}
+    snapshot_ts = pd.Timestamp.now().tz_localize(None)
     for exp in (tk.options or [])[:4]:
         oc = tk.option_chain(exp)
-        out[exp] = (oc.calls, oc.puts)
+        calls = oc.calls.copy()
+        puts = oc.puts.copy()
+        for frame, option_type in ((calls, "call"), (puts, "put")):
+            frame["symbol"] = sym
+            frame["snapshot_date"] = snapshot_ts
+            frame["expiry"] = exp
+            frame["option_type"] = option_type
+        out[exp] = (calls, puts)
     return out
 
-def analyze_options_full(chain: Dict, S: float, beta: float, rf: float = RF) -> Dict:
-    iv_near      = np.nan
+
+def fetch_option_spot(sym: str, fallback_spot: float, fallback_date: Any) -> Tuple[float, pd.Timestamp, str]:
+    fallback_date = pd.Timestamp(fallback_date)
+    if fallback_date.tz is not None:
+        fallback_date = fallback_date.tz_localize(None)
+    fallback_date = fallback_date.normalize()
+
+    tk = yf.Ticker(sym)
+    try:
+        fast_info = getattr(tk, "fast_info", {}) or {}
+        for key in ("last_price", "lastPrice", "regular_market_price", "regularMarketPrice"):
+            try:
+                spot = fast_info.get(key, np.nan) if hasattr(fast_info, "get") else fast_info[key]
+            except Exception:
+                spot = getattr(fast_info, key, np.nan)
+            try:
+                spot = float(spot) if spot is not None and not pd.isna(spot) else np.nan
+            except (TypeError, ValueError):
+                spot = np.nan
+            if np.isfinite(spot) and spot > 0:
+                return spot, pd.Timestamp.now().normalize(), f"fast_info.{key}"
+    except Exception:
+        pass
+
+    try:
+        hist = tk.history(period="5d", auto_adjust=True)
+        if len(hist) and "Close" in hist:
+            idx = hist.index
+            if getattr(idx, "tz", None) is not None:
+                hist.index = idx.tz_localize(None)
+            close = hist["Close"].dropna()
+            if len(close):
+                return float(close.iloc[-1]), pd.Timestamp(close.index[-1]).normalize(), "history_5d_close"
+    except Exception:
+        pass
+
+    return float(fallback_spot), fallback_date, "fallback_price_archive"
+
+def analyze_options_full(chain: Dict, S: float, beta: float, rf: float = RF,
+                         valuation_date: Optional[Any] = None) -> Dict:
+    iv_near = np.nan
     iv_mass_near = np.nan
-    gluon_rows   = []
-    smile_rows   = []
+    gluon_rows = []
+    smile_rows = []
     inertia_rows = []
-    eligible_rows = []
+    mass_rows = []
+    if valuation_date is None or pd.isna(valuation_date):
+        run_date = pd.Timestamp.now().normalize()
+    else:
+        run_date = pd.Timestamp(valuation_date)
+        if run_date.tz is not None:
+            run_date = run_date.tz_localize(None)
+        run_date = run_date.normalize()
+
+    def option_quote(row: pd.Series) -> Optional[Dict[str, float]]:
+        bid = float(row.get("bid", np.nan))
+        ask = float(row.get("ask", np.nan))
+        last = float(row.get("lastPrice", np.nan))
+        iv = float(row.get("impliedVolatility", np.nan))
+        volume = row.get("volume", np.nan)
+        open_interest = row.get("openInterest", np.nan)
+        volume = np.nan if pd.isna(volume) else float(volume)
+        open_interest = np.nan if pd.isna(open_interest) else float(open_interest)
+        bidask_valid = np.isfinite(bid) and np.isfinite(ask) and bid >= 0 and ask > 0 and ask >= bid
+        if bidask_valid:
+            mid = 0.5 * (bid + ask)
+            quote_source = "mid"
+            rel_spread = (ask - bid) / mid if mid > 0 else np.nan
+        elif np.isfinite(last) and last > 0:
+            mid = last
+            quote_source = "lastPrice"
+            rel_spread = np.nan
+        else:
+            return None
+        if not np.isfinite(mid) or mid <= 0:
+            return None
+        return {
+            "bid": bid,
+            "ask": ask,
+            "last": last,
+            "mid": mid,
+            "iv": iv,
+            "volume": volume,
+            "openInterest": open_interest,
+            "quote_source": quote_source,
+            "bidask_valid": bool(bidask_valid),
+            "rel_spread": rel_spread,
+        }
+
+    def row_at_strike(frame: pd.DataFrame, strike: float) -> Optional[pd.Series]:
+        rows = frame.loc[frame["strike"] == strike]
+        if rows.empty:
+            return None
+        return rows.iloc[0]
 
     for exp, (calls, puts) in chain.items():
-        T      = max((pd.Timestamp(exp) - pd.Timestamp.now()).days / 365.0, 1e-3)
+        T = max((pd.Timestamp(exp) - run_date).days / 365.0, 1e-3)
         common = np.intersect1d(calls["strike"].values, puts["strike"].values)
         if len(common) == 0:
             continue
-        atm = common[np.argmin(np.abs(common - S))]
+        atm = float(common[np.argmin(np.abs(common - S))])
 
-        if np.isnan(iv_near):
-            iv_c = calls.loc[calls["strike"] == atm, "impliedVolatility"]
-            iv_p = puts.loc[puts["strike"]  == atm, "impliedVolatility"]
-            iv_c = float(iv_c.iloc[0]) if len(iv_c) else np.nan
-            iv_p = float(iv_p.iloc[0]) if len(iv_p) else np.nan
-            iv_near = float(np.nanmean([iv_c, iv_p]))
+        call_atm_row = row_at_strike(calls, atm)
+        put_atm_row = row_at_strike(puts, atm)
+        call_atm_q = option_quote(call_atm_row) if call_atm_row is not None else None
+        put_atm_q = option_quote(put_atm_row) if put_atm_row is not None else None
 
-        if not np.isnan(beta) and T >= (7.0 / 365.0):
-            call_atm = calls[calls["strike"] == atm]
-            put_atm = puts[puts["strike"] == atm]
-            if len(call_atm) > 0 and len(put_atm) > 0:
-                c = call_atm.iloc[0]
-                if (
-                    pd.notna(c.get("bid"))
-                    and pd.notna(c.get("ask"))
-                    and float(c["bid"]) > 0
-                    and float(c["ask"]) > 0
-                    and pd.notna(c.get("impliedVolatility"))
-                    and float(c["impliedVolatility"]) > 0
-                ):
-                    oi = c.get("openInterest", 0)
-                    vol = c.get("volume", 0)
-                    oi = 0 if pd.isna(oi) else float(oi)
-                    vol = 0 if pd.isna(vol) else float(vol)
-                    if oi > 0 or vol > 0:
-                        call_mid = 0.5 * (float(c["bid"]) + float(c["ask"]))
-                        iv_mass = implied_volatility_mass(
-                            call_mid, S, atm, T, rf, beta, "call",
-                            initial_sigma=float(c["impliedVolatility"])
-                        )
-                        if np.isfinite(iv_mass):
-                            eligible_rows.append((T, iv_mass))
+        iv_c = call_atm_q["iv"] if call_atm_q is not None else np.nan
+        iv_p = put_atm_q["iv"] if put_atm_q is not None else np.nan
+        iv_mean = float(np.nanmean([iv_c, iv_p]))
+        if np.isnan(iv_near) and np.isfinite(iv_mean):
+            iv_near = iv_mean
 
-        # put-call parity residual ? "gluon" arbitrage measure (?3)
-        calls_k = calls.set_index("strike")
-        puts_k = puts.set_index("strike")
-        k_comm = calls_k.index.intersection(puts_k.index)
-        valid_rows = []
-        for k in k_comm:
-            c = calls_k.loc[k]
-            p = puts_k.loc[k]
-            if isinstance(c, pd.DataFrame):
-                c = c.iloc[0]
-            if isinstance(p, pd.DataFrame):
-                p = p.iloc[0]
-            if (
-                pd.isna(c.get("bid")) or pd.isna(c.get("ask"))
-                or float(c["bid"]) <= 0 or float(c["ask"]) <= 0
-            ):
+        if call_atm_q is not None and not np.isnan(beta) and T > 0:
+            initial_sigma = call_atm_q["iv"] if np.isfinite(call_atm_q["iv"]) and call_atm_q["iv"] > 0 else 0.2
+            iv_mass = implied_volatility_mass(
+                call_atm_q["mid"], S, atm, T, rf, beta, "call",
+                initial_sigma=initial_sigma
+            )
+            if np.isfinite(iv_mass):
+                mass_rows.append((T, iv_mass))
+
+        for k in common:
+            k = float(k)
+            c_row = row_at_strike(calls, k)
+            p_row = row_at_strike(puts, k)
+            c_q = option_quote(c_row) if c_row is not None else None
+            p_q = option_quote(p_row) if p_row is not None else None
+            if c_q is None or p_q is None:
                 continue
-            if (
-                pd.isna(p.get("bid")) or pd.isna(p.get("ask"))
-                or float(p["bid"]) <= 0 or float(p["ask"]) <= 0
-            ):
-                continue
-            c_mid = 0.5 * (float(c["bid"]) + float(c["ask"]))
-            p_mid = 0.5 * (float(p["bid"]) + float(p["ask"]))
-            valid_rows.append((abs(float(k) - S), float(k), c_mid, p_mid))
-        if valid_rows:
-            _, k, C, P = min(valid_rows, key=lambda x: x[0])
             synth = S - k * np.exp(-rf * T)
-            residual = (C - P) - synth
+            residual = (c_q["mid"] - p_q["mid"]) - synth
+            spread_tol = 0.5 * ((c_q["ask"] - c_q["bid"]) + (p_q["ask"] - p_q["bid"])) if c_q["bidask_valid"] and p_q["bidask_valid"] else np.nan
+            parity_tolerance = max(0.05, 0.001 * S, spread_tol)
+            is_conserved = bool(np.isfinite(residual) and np.isfinite(parity_tolerance) and abs(residual) <= parity_tolerance)
             gluon_rows.append({
-                "exp": exp, "K": k, "T": T,
-                "C_mid": C, "P_mid": P,
-                "C_minus_P": C - P, "synth": synth, "residual": residual
+                "exp": exp,
+                "valuation_date": run_date,
+                "spot": S,
+                "K": k,
+                "T": T,
+                "C_mid": c_q["mid"],
+                "P_mid": p_q["mid"],
+                "C_minus_P": c_q["mid"] - p_q["mid"],
+                "synth": synth,
+                "residual": residual,
+                "parity_tolerance": parity_tolerance,
+                "is_conserved": is_conserved,
+                "call_quote_source": c_q["quote_source"],
+                "put_quote_source": p_q["quote_source"],
+                "call_bidask_valid": c_q["bidask_valid"],
+                "put_bidask_valid": p_q["bidask_valid"],
+                "call_rel_spread": c_q["rel_spread"],
+                "put_rel_spread": p_q["rel_spread"],
+                "call_volume": c_q["volume"],
+                "put_volume": p_q["volume"],
+                "call_openInterest": c_q["openInterest"],
+                "put_openInterest": p_q["openInterest"],
+                "call_lastTradeDate": c_row.get("lastTradeDate", pd.NaT),
+                "put_lastTradeDate": p_row.get("lastTradeDate", pd.NaT),
             })
-
-        # volatility smile adjusted for mass correction (?10)
-        dsm = calls[["strike", "impliedVolatility", "lastPrice", "bid", "ask"]].dropna()
-        dsm = dsm[(dsm["impliedVolatility"] > 0) & (dsm["strike"] > 0) & (dsm["lastPrice"] > 0)]
-        dsm = dsm.assign(log_moneyness=np.log(dsm["strike"] / S))
-        dsm = dsm[dsm["log_moneyness"].abs() <= 0.25]
-        if len(dsm) >= 5 and not np.isnan(beta) and T >= (5.0 / 365.0):
-            iv_adj = []
-            for _, row in dsm.iterrows():
-                iv = implied_volatility_mass(
-                    row["lastPrice"], S, row["strike"], T, rf, beta, "call",
-                    initial_sigma=float(row["impliedVolatility"])
+        if not np.isnan(beta):
+            smile_points = []
+            for _, row in calls.iterrows():
+                strike = float(row.get("strike", np.nan))
+                if not np.isfinite(strike) or strike <= 0:
+                    continue
+                q = option_quote(row)
+                if q is None:
+                    continue
+                log_moneyness = float(np.log(strike / S))
+                initial_sigma = q["iv"] if np.isfinite(q["iv"]) and q["iv"] > 0 else 0.2
+                iv_adj = implied_volatility_mass(
+                    q["mid"], S, strike, T, rf, beta, "call",
+                    initial_sigma=initial_sigma
                 )
-                iv_adj.append(iv)
-            dsm = dsm.assign(iv_adj=iv_adj)
-            dsm = dsm[np.isfinite(dsm["iv_adj"]) & (dsm["iv_adj"] >= 0.01) & (dsm["iv_adj"] <= 3.0)]
-            if len(dsm) >= 5 and dsm["log_moneyness"].nunique() >= 2:
-                slope, intercept, r_value, p_value, std_err = linregress(dsm["log_moneyness"], dsm["iv_adj"])
+                if np.isfinite(iv_adj):
+                    smile_points.append((log_moneyness, iv_adj))
+            if len(smile_points) >= 2 and len(set(x for x, _ in smile_points)) >= 2:
+                x, y = zip(*smile_points)
+                slope, intercept, r_value, p_value, std_err = linregress(x, y)
                 smile_rows.append({
                     "exp": exp,
+                    "valuation_date": run_date,
+                    "spot": S,
                     "T": T,
-                    "n_points": len(dsm),
+                    "n_points": len(smile_points),
                     "slope": slope,
                     "intercept": intercept,
                     "r_value": r_value,
@@ -690,30 +888,29 @@ def analyze_options_full(chain: Dict, S: float, beta: float, rf: float = RF) -> 
                     "std_err": std_err,
                 })
 
-        # financial inertia per expiry: I = sigma^2 / beta  (?9)
-        if not np.isnan(beta) and beta != 0:
-            iv_strike = calls.set_index("strike")["impliedVolatility"]
-            if atm in iv_strike.index:
-                sigma = iv_strike.loc[atm]
-                inertia_rows.append({
-                    "exp": exp, "T": T, "IV": sigma,
-                    "inertia": financial_inertia(sigma, beta)
-                })
+        if not np.isnan(beta) and beta != 0 and np.isfinite(iv_mean):
+            inertia_rows.append({
+                "exp": exp,
+                "valuation_date": run_date,
+                "spot": S,
+                "T": T,
+                "IV": iv_mean,
+                "inertia": financial_inertia(iv_mean, beta)
+            })
 
-    iv_mass_near = min(eligible_rows, key=lambda x: x[0])[1] if eligible_rows else np.nan
-    mass_corr   = -beta * (iv_near ** 2) if not np.isnan(beta) and not np.isnan(iv_near) else np.nan
+    iv_mass_near = min(mass_rows, key=lambda x: x[0])[1] if mass_rows else np.nan
+    mass_corr = -beta * (iv_near ** 2) if not np.isnan(beta) and not np.isnan(iv_near) else np.nan
     inertia_atm = financial_inertia(iv_near, beta) if not np.isnan(beta) and not np.isnan(iv_near) else np.nan
 
     return {
-        "iv_near":        iv_near,
-        "iv_mass_near":   iv_mass_near,
-        "mass_corr":      mass_corr,
-        "inertia_atm":    inertia_atm,
-        "gluon":          pd.DataFrame(gluon_rows),
-        "smile":          pd.DataFrame(smile_rows),
+        "iv_near": iv_near,
+        "iv_mass_near": iv_mass_near,
+        "mass_corr": mass_corr,
+        "inertia_atm": inertia_atm,
+        "gluon": pd.DataFrame(gluon_rows),
+        "smile": pd.DataFrame(smile_rows),
         "inertia_by_exp": pd.DataFrame(inertia_rows)
     }
-
 
 def build_pair_history(price_plus: pd.Series, price_minus: pd.Series,
                        regime: pd.Series, strat_ret: pd.Series, bh_ret: pd.Series) -> pd.DataFrame:
@@ -923,6 +1120,11 @@ def export_full_results_to_xlsx(prices: Dict[str, pd.Series],
             "end_date": price.index.max(),
             "start_price": float(price.iloc[0]),
             "end_price": float(price.iloc[-1]),
+            "price_archive_spot": profile.get("price_archive_spot", float(price.iloc[-1])),
+            "price_archive_date": profile.get("price_archive_date", price.index.max()),
+            "option_spot": profile.get("option_spot", profile.get("S")),
+            "option_spot_date": profile.get("option_spot_date"),
+            "option_spot_source": profile.get("option_spot_source"),
             "beta": profile["beta"],
             "alpha": profile["alpha"],
             "r2": profile["r2"],
@@ -953,6 +1155,11 @@ def export_full_results_to_xlsx(prices: Dict[str, pd.Series],
                     pd.DataFrame([{
                         "symbol": sym,
                         "spot": profile["S"],
+                        "price_archive_spot": profile.get("price_archive_spot"),
+                        "price_archive_date": profile.get("price_archive_date"),
+                        "option_spot": profile.get("option_spot", profile.get("S")),
+                        "option_spot_date": profile.get("option_spot_date"),
+                        "option_spot_source": profile.get("option_spot_source"),
                         "beta": profile["beta"],
                         "alpha": profile["alpha"],
                         "r2": profile["r2"],
@@ -1161,6 +1368,7 @@ def main():
         except Exception:
             chains[sym] = {}
 
+
     print("\n[3] Full analysis (beta, IV standard, IV mass-corrected, adjusted smile)...")
     profiles = {}
     models = {}
@@ -1171,11 +1379,18 @@ def main():
         model = CompleteFinancialMassModel(price, config=config)
         models[sym] = model
         beta, alpha, r2 = model.beta, model.alpha, model.r2
-        S = float(price.iloc[-1])
-        opts = analyze_options_full(chains[sym], S, beta, config.rf)
+        archive_spot = float(price.iloc[-1])
+        archive_spot_date = pd.Timestamp(price.index[-1]).normalize()
+        option_spot, option_spot_date, option_spot_source = fetch_option_spot(sym, archive_spot, archive_spot_date)
+        opts = analyze_options_full(chains[sym], option_spot, beta, config.rf, valuation_date=option_spot_date)
         profiles[sym] = {
             "beta": beta, "alpha": alpha, "r2": r2,
-            "classification": model.classification, "S": S,
+            "classification": model.classification, "S": option_spot,
+            "price_archive_spot": archive_spot,
+            "price_archive_date": archive_spot_date,
+            "option_spot": option_spot,
+            "option_spot_date": option_spot_date,
+            "option_spot_source": option_spot_source,
             **opts,
         }
         asset_exports[sym] = build_asset_diagnostics_exports(price, model, config, asset_calculation_history)
